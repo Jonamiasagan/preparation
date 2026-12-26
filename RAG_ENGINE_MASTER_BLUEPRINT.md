@@ -39,11 +39,13 @@ To spin up the Qdrant Vector Database in an isolated container without needing m
 services:
   qdrant:
     image: qdrant/qdrant:latest
+    container_name: qdrant_engine
+    restart: unless-stopped
     ports:
       - "6333:6333" # Port 6333: REST API & Web Dashboard (used by our Python client and browser UI)
       - "6334:6334" # Port 6334: High-speed gRPC interface (for ultra-low-latency production search)
     volumes:
-      - ./qdrant_storage:/qdrant/storage # Maps container storage to local folder so vectors don't vanish on reboot
+      - "./qdrant_storage:/qdrant/storage" # Maps container storage to local folder so vectors don't vanish on reboot
 ```
 
 ---
@@ -57,7 +59,7 @@ Centralizes every magic string, port number, model name, and dimension. If your 
 ```python
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-class Settings(BaseSettings):
+class settings(BaseSettings):
     # Where Qdrant lives
     qdrant_host: str = "localhost"
     qdrant_port: int = 6333
@@ -75,10 +77,10 @@ class Settings(BaseSettings):
     chunk_overlap: int = 100
 
     # Reads from .env file automatically if present
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 # Singleton Pattern: Create one instance that the entire app shares
-settings = Settings()
+settings = settings()
 ```
 
 ---
@@ -207,21 +209,30 @@ Converts raw strings into mathematical vectors (arrays of 384 floating-point num
 ### Key Lines & Why We Wrote Them
 ```python
 from fastembed import TextEmbedding
+from preparation.config import settings
 
 class LocalEmbedder:
     def __init__(self, model_name: str | None = None):
-        # Loads ONNX runtime weights once in RAM (~67MB)
+        # 1. Fallback to settings.embedding_model if no model_name is provided
+        self.model_name = model_name or settings.embedding_model
+        # 2. Loads ONNX runtime weights once in RAM (~67MB)
         self.model = TextEmbedding(model_name=self.model_name)
 
     def embed_chunks(self, texts: list[str]) -> list[list[float]]:
-        # FastEmbed returns a Python generator; we convert to list of float lists
-        embeddings_generator = self.model.embed(texts)
-        return [emb.tolist() for emb in embeddings_generator]
+        # Guard clause: return empty list if no text was passed
+        if len(texts) == 0:
+            return []
+        embeddings = self.model.embed(texts)
+        # Convert NumPy/ONNX vector generators to native Python float lists
+        list_of_floats = [vector.tolist() for vector in embeddings]
+        return list_of_floats
 
     def embed_query(self, query: str) -> list[float]:
-        # FastEmbed has an optimized embed_query for search queries
-        query_generator = self.model.embed_query(query)
-        return next(query_generator).tolist()
+        # Guard clause: reject empty queries before hitting the model
+        if not query.strip():
+            raise ValueError("Query cannot be empty")
+        # Reuse embed_chunks to generate a single query vector
+        return self.embed_chunks([query])[0]
 ```
 
 ---
@@ -233,25 +244,39 @@ Talks directly to Qdrant. It manages collection creation, idempotent upserts (pr
 
 ### Key Lines & Why We Wrote Them
 ```python
+from qdrant_client import QdrantClient, models
+from preparation.config import settings
+import uuid
+
 class QdrantStorage:
     def __init__(self):
         # Persistent client connection
         self.client = QdrantClient(host=settings.qdrant_host, port=settings.qdrant_port)
 
-    def ensure_collection_exists(self, collection_name: str | None = None) -> bool:
-        # Idempotent: checks before creating to avoid 409 Conflict errors
-        if self.client.collection_exists(collection_name=target):
+    def health(self) -> bool:
+        try:
+            self.client.get_collections()
+            return True
+        except Exception:
             return False
-        self.client.create_collection(
-            collection_name=target,
-            vectors_config=models.VectorParams(
-                size=settings.embedding_dim,       # Must match embedder output (384)
-                distance=models.Distance.COSINE   # Cosine similarity for semantic search
-            )
-        )
-        return True
 
-    def upsert_chunks(self, chunks: list, vectors: list[list[float]], tenant_id: str | None = None) -> int:
+    def ensure_collection_exists(self, collection_name: str | None = None) -> bool:
+        target_collection = collection_name or settings.collection_name
+        # Idempotent: checks before creating to avoid 409 Conflict errors
+        if self.client.collection_exists(collection_name=target_collection):
+            return False
+        else:
+            self.client.create_collection(
+                collection_name=target_collection,
+                vectors_config=models.VectorParams(
+                    size=settings.embedding_dim,       # Must match embedder output (384)
+                    distance=models.Distance.COSINE   # Cosine similarity for semantic search
+                )
+            )
+            return True
+
+    def upsert_chunks(self, chunks: list, vectors: list[list[float]], tenant_id: str | None = None, collection_name: str | None = None) -> int:
+        target_collection = collection_name or settings.collection_name
         points = []
         for chunk, vector in zip(chunks, vectors):
             # Deterministic UUID5: Same chunk_id always generates the same point UUID!
@@ -271,10 +296,11 @@ class QdrantStorage:
                 }
             )
             points.append(point)
-        self.client.upsert(collection_name=target, points=points)
+        self.client.upsert(collection_name=target_collection, points=points)
         return len(points)
 
-    def search(self, query_vector: list[float], limit: int = 3, tenant_id: str | None = None):
+    def search(self, query_vector: list[float], limit: int = 3, tenant_id: str | None = None, collection_name: str | None = None):
+        target_collection = collection_name or settings.collection_name
         # ENTERPRISE MULTI-TENANCY:
         # Pre-filters data in the vector index so company A CANNOT see company B's vectors
         query_filter = None
@@ -289,7 +315,7 @@ class QdrantStorage:
             )
 
         results = self.client.query_points(
-            collection_name=target,
+            collection_name=target_collection,
             query=query_vector,
             query_filter=query_filter,
             limit=limit

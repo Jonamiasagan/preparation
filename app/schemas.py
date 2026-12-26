@@ -25,5 +25,6 @@ class ResultItem(BaseModel):
     header:str | None=None
 class searchresponse(BaseModel):
     query: str
+    
     total_found : int
     results:list[ResultItem]
